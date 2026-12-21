@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Script: auto_create_vmbr_cf_routing.sh
-# Purpose: Creates an isolated, persistent PVE Linux bridge and attaches a
-#          veth interface to an LXC container. Restart is optional and detached.
+# Purpose: Creates or reuses an isolated, persistent PVE Linux bridge and
+#          attaches a veth interface to an LXC container. Restart is optional.
 # ==============================================================================
 
 set -uo pipefail
@@ -42,9 +42,12 @@ done
 read -rp "[?] Enter Linux Bridge name [Default: ${DEFAULT_BRIDGE}]: " USER_BRIDGE
 BRIDGE_NAME="${USER_BRIDGE:-$DEFAULT_BRIDGE}"
 
+BRIDGE_ALREADY_EXISTS=false
 if bridge_exists "$BRIDGE_NAME"; then
-  echo "[-] Error: Bridge ${BRIDGE_NAME} is already in use on this system!"
-  exit 1
+  BRIDGE_ALREADY_EXISTS=true
+  echo "[+] Bridge ${BRIDGE_NAME} already exists; using it."
+else
+  echo "[*] Bridge ${BRIDGE_NAME} does not exist yet; it will be created."
 fi
 
 # ------------------------------------------------------------------------------
@@ -147,13 +150,23 @@ HOST_ENTRY="${HOST_PVE_IP} px.local"
 # ------------------------------------------------------------------------------
 echo ""
 echo "=== Summary of Changes ==="
-echo " Bridge Name:    ${BRIDGE_NAME} (Isolated, persistent)"
+echo " Bridge Name:    ${BRIDGE_NAME} (existing or new)"
 echo " Host Bridge IP: ${PVE_BRIDGE_IP}"
 echo " LXC ID:         ${CT_ID}"
 echo " LXC Interface:  ${LXC_IF_NAME} (slot net${NEXT_NET_INDEX})"
 echo " LXC IP:         ${LXC_BRIDGE_IP}"
 echo " /etc/hosts:     ${HOST_PVE_IP} px.local (inside LXC ${CT_ID})"
 echo "=========================="
+
+if [ "$BRIDGE_ALREADY_EXISTS" = true ]; then
+  if ip -br addr show "$BRIDGE_NAME" 2>/dev/null | grep -q "$IP_ONLY"; then
+    echo "[+] Existing bridge ${BRIDGE_NAME} already has ${PVE_BRIDGE_IP}"
+  else
+    echo "[!] Existing bridge ${BRIDGE_NAME} may not have ${PVE_BRIDGE_IP}"
+    echo "    Continuing anyway."
+  fi
+fi
+
 read -rp "Proceed with configuration? [y/N]: " CONFIRM
 
 if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
@@ -164,15 +177,19 @@ fi
 # ------------------------------------------------------------------------------
 # 7. Apply Network Configuration to Proxmox Host
 # ------------------------------------------------------------------------------
-BACKUP_FILE="${INTERFACES_FILE}.bak.$(date +%Y%m%d-%H%M%S)"
-echo "[*] Backing up ${INTERFACES_FILE} to ${BACKUP_FILE}..."
-if ! cp -a "$INTERFACES_FILE" "$BACKUP_FILE"; then
-  echo "[-] Error: Backup failed. Aborting, nothing was changed."
-  exit 1
-fi
+if [ "$BRIDGE_ALREADY_EXISTS" = false ]; then
+  BACKUP_FILE="${INTERFACES_FILE}.bak.$(date +%Y%m%d-%H%M%S)"
+  echo "[*] Backing up ${INTERFACES_FILE} to ${BACKUP_FILE}..."
+  if ! cp -a "$INTERFACES_FILE" "$BACKUP_FILE"; then
+    echo "[-] Error: Backup failed. Aborting, nothing was changed."
+    exit 1
+  fi
 
-echo "[*] Adding bridge ${BRIDGE_NAME} to ${INTERFACES_FILE}..."
-cat <<EOF >> "$INTERFACES_FILE"
+  if bridge_defined "$BRIDGE_NAME"; then
+    echo "[i] Bridge ${BRIDGE_NAME} already exists in ${INTERFACES_FILE}; skipping config append."
+  else
+    echo "[*] Adding bridge ${BRIDGE_NAME} to ${INTERFACES_FILE}..."
+    cat <<EOF >> "$INTERFACES_FILE"
 
 # Isolated bridge for LXC host communication
 auto ${BRIDGE_NAME}
@@ -182,20 +199,26 @@ iface ${BRIDGE_NAME} inet static
 	bridge-stp off
 	bridge-fd 0
 EOF
+  fi
 
-echo "[*] Bringing up network interface ${BRIDGE_NAME}..."
-if ! ifup "$BRIDGE_NAME"; then
-  echo "[-] Error: 'ifup ${BRIDGE_NAME}' failed. The LXC config was NOT changed."
-  echo "    Check:  journalctl -b -u networking"
-  echo "    Backup: ${BACKUP_FILE}"
-  exit 1
-fi
+  if ! ip link show "$BRIDGE_NAME" >/dev/null 2>&1; then
+    echo "[*] Bringing up network interface ${BRIDGE_NAME}..."
+    if ! ifup "$BRIDGE_NAME"; then
+      echo "[-] Error: 'ifup ${BRIDGE_NAME}' failed. The LXC config was NOT changed."
+      echo "    Check:  journalctl -b -u networking"
+      echo "    Backup: ${BACKUP_FILE}"
+      exit 1
+    fi
+  fi
 
-if ! ip -br addr show "$BRIDGE_NAME" | grep -q "$IP_ONLY"; then
-  echo "[-] Error: ${BRIDGE_NAME} is up but does not have ${IP_ONLY}. The LXC config was NOT changed."
-  exit 1
+  if ! ip -br addr show "$BRIDGE_NAME" | grep -q "$IP_ONLY"; then
+    echo "[-] Error: ${BRIDGE_NAME} is up but does not have ${IP_ONLY}. The LXC config was NOT changed."
+    exit 1
+  fi
+  echo "[+] ${BRIDGE_NAME} is up with ${PVE_BRIDGE_IP}"
+else
+  echo "[+] Reusing existing bridge ${BRIDGE_NAME}"
 fi
-echo "[+] ${BRIDGE_NAME} is up with ${PVE_BRIDGE_IP}"
 
 # ------------------------------------------------------------------------------
 # 8. Attach Network Interface to LXC Config
