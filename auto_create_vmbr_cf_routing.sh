@@ -28,6 +28,10 @@ bridge_exists() {
   ip link show "$1" >/dev/null 2>&1 || bridge_defined "$1"
 }
 
+bridge_ip() {
+  ip -4 addr show dev "$1" 2>/dev/null | awk '/inet / {print $2; exit}'
+}
+
 # ------------------------------------------------------------------------------
 # 1. Determine Bridge Name
 # ------------------------------------------------------------------------------
@@ -51,7 +55,7 @@ else
 fi
 
 # ------------------------------------------------------------------------------
-# 2. Determine Bridge IP / Subnet Safety Check
+# 2. Determine Bridge IP / Subnet
 # ------------------------------------------------------------------------------
 SUGGESTED_PVE_IP="10.20.30.2"
 
@@ -66,22 +70,39 @@ check_ip_conflict() {
   return 1
 }
 
-if check_ip_conflict "$SUGGESTED_PVE_IP"; then
-  echo "[!] Notice: $SUGGESTED_PVE_IP or its subnet is in use."
-  COUNTER=31
-  while check_ip_conflict "10.20.${COUNTER}.2"; do
-    ((COUNTER++))
-  done
-  SUGGESTED_PVE_IP="10.20.${COUNTER}.2"
-  echo "[+] Suggested non-conflicting IP: ${SUGGESTED_PVE_IP}"
+if [ "$BRIDGE_ALREADY_EXISTS" = true ]; then
+  EXISTING_CIDR="$(bridge_ip "$BRIDGE_NAME" || true)"
+  if [ -n "$EXISTING_CIDR" ]; then
+    PVE_BRIDGE_IP="$EXISTING_CIDR"
+    IP_ONLY=$(echo "$PVE_BRIDGE_IP" | cut -d'/' -f1)
+    BASE_OCTETS=$(echo "$IP_ONLY" | cut -d. -f1-3)
+    SUGGESTED_LXC_IP="${BASE_OCTETS}.3"
+    echo "[+] Reusing existing bridge IP: ${PVE_BRIDGE_IP}"
+  else
+    echo "[!] Existing bridge ${BRIDGE_NAME} has no IPv4 address."
+    read -rp "[?] Enter Proxmox Host Bridge IP (CIDR /24) [Default: ${SUGGESTED_PVE_IP}/24]: " USER_PVE_IP
+    PVE_BRIDGE_IP="${USER_PVE_IP:-${SUGGESTED_PVE_IP}/24}"
+    IP_ONLY=$(echo "$PVE_BRIDGE_IP" | cut -d'/' -f1)
+    BASE_OCTETS=$(echo "$IP_ONLY" | cut -d. -f1-3)
+    SUGGESTED_LXC_IP="${BASE_OCTETS}.3"
+  fi
+else
+  if check_ip_conflict "$SUGGESTED_PVE_IP"; then
+    echo "[!] Notice: $SUGGESTED_PVE_IP or its subnet is in use."
+    COUNTER=31
+    while check_ip_conflict "10.20.${COUNTER}.2"; do
+      ((COUNTER++))
+    done
+    SUGGESTED_PVE_IP="10.20.${COUNTER}.2"
+    echo "[+] Suggested non-conflicting IP: ${SUGGESTED_PVE_IP}"
+  fi
+
+  read -rp "[?] Enter Proxmox Host Bridge IP (CIDR /24) [Default: ${SUGGESTED_PVE_IP}/24]: " USER_PVE_IP
+  PVE_BRIDGE_IP="${USER_PVE_IP:-${SUGGESTED_PVE_IP}/24}"
+  IP_ONLY=$(echo "$PVE_BRIDGE_IP" | cut -d'/' -f1)
+  BASE_OCTETS=$(echo "$IP_ONLY" | cut -d. -f1-3)
+  SUGGESTED_LXC_IP="${BASE_OCTETS}.3"
 fi
-
-read -rp "[?] Enter Proxmox Host Bridge IP (CIDR /24) [Default: ${SUGGESTED_PVE_IP}/24]: " USER_PVE_IP
-PVE_BRIDGE_IP="${USER_PVE_IP:-${SUGGESTED_PVE_IP}/24}"
-
-IP_ONLY=$(echo "$PVE_BRIDGE_IP" | cut -d'/' -f1)
-BASE_OCTETS=$(echo "$IP_ONLY" | cut -d. -f1-3)
-SUGGESTED_LXC_IP="${BASE_OCTETS}.3"
 
 # ------------------------------------------------------------------------------
 # 3. Locate Target LXC Container
@@ -159,12 +180,7 @@ echo " /etc/hosts:     ${HOST_PVE_IP} px.local (inside LXC ${CT_ID})"
 echo "=========================="
 
 if [ "$BRIDGE_ALREADY_EXISTS" = true ]; then
-  if ip -br addr show "$BRIDGE_NAME" 2>/dev/null | grep -q "$IP_ONLY"; then
-    echo "[+] Existing bridge ${BRIDGE_NAME} already has ${PVE_BRIDGE_IP}"
-  else
-    echo "[!] Existing bridge ${BRIDGE_NAME} may not have ${PVE_BRIDGE_IP}"
-    echo "    Continuing anyway."
-  fi
+  echo "[+] Existing bridge subnet will be reused from ${PVE_BRIDGE_IP}"
 fi
 
 read -rp "Proceed with configuration? [y/N]: " CONFIRM
@@ -217,7 +233,7 @@ EOF
   fi
   echo "[+] ${BRIDGE_NAME} is up with ${PVE_BRIDGE_IP}"
 else
-  echo "[+] Reusing existing bridge ${BRIDGE_NAME}"
+  echo "[+] Reusing existing bridge ${BRIDGE_NAME} with subnet ${PVE_BRIDGE_IP}"
 fi
 
 # ------------------------------------------------------------------------------
