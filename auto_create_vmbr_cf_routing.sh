@@ -19,6 +19,7 @@ echo " Proxmox Isolated Bridge & LXC Setup Script"
 echo "=========================================="
 
 # Returns 0 if the bridge is defined (auto/iface line) in the interfaces file
+
 bridge_defined() {
   grep -qE "^[[:space:]]*(auto|iface)[[:space:]]+${1}([[:space:]]|$)" "$INTERFACES_FILE" 2>/dev/null
 }
@@ -30,6 +31,33 @@ bridge_exists() {
 
 bridge_ip() {
   ip -4 addr show dev "$1" 2>/dev/null | awk '/inet / {print $2; exit}'
+}
+
+ip_in_use() {
+  local candidate="$1"
+  ip -4 addr show | grep -qw "$candidate" && return 0
+
+  for conf in /etc/pve/lxc/*.conf; do
+    [ -e "$conf" ] || continue
+    if grep -Eoq "ip=${candidate}(/|,|$)" "$conf"; then
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+find_free_lxc_ip() {
+  local base="$1"
+  local n
+  for n in $(seq 3 254); do
+    local candidate="${base}.${n}/24"
+    if ! ip_in_use "${base}.${n}"; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
 }
 
 # ------------------------------------------------------------------------------
@@ -76,7 +104,6 @@ if [ "$BRIDGE_ALREADY_EXISTS" = true ]; then
     PVE_BRIDGE_IP="$EXISTING_CIDR"
     IP_ONLY=$(echo "$PVE_BRIDGE_IP" | cut -d'/' -f1)
     BASE_OCTETS=$(echo "$IP_ONLY" | cut -d. -f1-3)
-    SUGGESTED_LXC_IP="${BASE_OCTETS}.3"
     echo "[+] Reusing existing bridge IP: ${PVE_BRIDGE_IP}"
   else
     echo "[!] Existing bridge ${BRIDGE_NAME} has no IPv4 address."
@@ -84,7 +111,6 @@ if [ "$BRIDGE_ALREADY_EXISTS" = true ]; then
     PVE_BRIDGE_IP="${USER_PVE_IP:-${SUGGESTED_PVE_IP}/24}"
     IP_ONLY=$(echo "$PVE_BRIDGE_IP" | cut -d'/' -f1)
     BASE_OCTETS=$(echo "$IP_ONLY" | cut -d. -f1-3)
-    SUGGESTED_LXC_IP="${BASE_OCTETS}.3"
   fi
 else
   if check_ip_conflict "$SUGGESTED_PVE_IP"; then
@@ -101,8 +127,14 @@ else
   PVE_BRIDGE_IP="${USER_PVE_IP:-${SUGGESTED_PVE_IP}/24}"
   IP_ONLY=$(echo "$PVE_BRIDGE_IP" | cut -d'/' -f1)
   BASE_OCTETS=$(echo "$IP_ONLY" | cut -d. -f1-3)
-  SUGGESTED_LXC_IP="${BASE_OCTETS}.3"
 fi
+
+SUGGESTED_LXC_IP="$(find_free_lxc_ip "$BASE_OCTETS")"
+if [ -z "${SUGGESTED_LXC_IP:-}" ]; then
+  echo "[-] Error: no free LXC IP found in ${BASE_OCTETS}.0/24"
+  exit 1
+fi
+echo "[+] Suggested free LXC IP: ${SUGGESTED_LXC_IP}"
 
 # ------------------------------------------------------------------------------
 # 3. Locate Target LXC Container
@@ -137,12 +169,11 @@ if ! pct config "$CT_ID" >/dev/null 2>&1; then
 fi
 
 ROOTFS_PATH="/var/lib/lxc/${CT_ID}/rootfs"
+CONF_FILE="/etc/pve/lxc/${CT_ID}.conf"
 
 # ------------------------------------------------------------------------------
 # 4. Determine LXC Interface Name (Starting at eth1)
 # ------------------------------------------------------------------------------
-CONF_FILE="/etc/pve/lxc/${CT_ID}.conf"
-
 NEXT_NET_INDEX=0
 while grep -q "^net${NEXT_NET_INDEX}:" "$CONF_FILE" 2>/dev/null; do
   ((NEXT_NET_INDEX++))
@@ -160,8 +191,13 @@ LXC_IF_NAME="${USER_IF_NAME:-$DEFAULT_IF_NAME}"
 # ------------------------------------------------------------------------------
 # 5. Determine LXC Container IP
 # ------------------------------------------------------------------------------
-read -rp "[?] Enter LXC IP for bridge connection [Default: ${SUGGESTED_LXC_IP}/24]: " USER_LXC_IP
-LXC_BRIDGE_IP="${USER_LXC_IP:-${SUGGESTED_LXC_IP}/24}"
+read -rp "[?] Enter LXC IP for bridge connection [Default: ${SUGGESTED_LXC_IP}]: " USER_LXC_IP
+LXC_BRIDGE_IP="${USER_LXC_IP:-$SUGGESTED_LXC_IP}"
+
+if ip_in_use "${LXC_BRIDGE_IP%/*}"; then
+  echo "[-] Error: ${LXC_BRIDGE_IP%/*} is already in use."
+  exit 1
+fi
 
 HOST_PVE_IP="$IP_ONLY"
 HOST_ENTRY="${HOST_PVE_IP} px.local"
@@ -179,12 +215,7 @@ echo " LXC IP:         ${LXC_BRIDGE_IP}"
 echo " /etc/hosts:     ${HOST_PVE_IP} px.local (inside LXC ${CT_ID})"
 echo "=========================="
 
-if [ "$BRIDGE_ALREADY_EXISTS" = true ]; then
-  echo "[+] Existing bridge subnet will be reused from ${PVE_BRIDGE_IP}"
-fi
-
 read -rp "Proceed with configuration? [y/N]: " CONFIRM
-
 if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
   echo "[-] Aborted by user."
   exit 0
@@ -221,7 +252,7 @@ EOF
     echo "[*] Bringing up network interface ${BRIDGE_NAME}..."
     if ! ifup "$BRIDGE_NAME"; then
       echo "[-] Error: 'ifup ${BRIDGE_NAME}' failed. The LXC config was NOT changed."
-      echo "    Check:  journalctl -b -u networking"
+	  echo "    Check:  journalctl -b -u networking"
       echo "    Backup: ${BACKUP_FILE}"
       exit 1
     fi
